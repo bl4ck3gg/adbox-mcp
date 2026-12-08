@@ -38,6 +38,10 @@ type Conn struct {
 	Sender
 	// RawTCPConn 为建立连接时的 *net.TCPConn，供 CloseWrite 半关闭写端（如对端需 stdin EOF）；非 TCP 或未设置时为 nil。
 	RawTCPConn *net.TCPConn
+	// Raw 是建立连接时的 net.Conn 本身（可能是 SOCKS5 包装，不一定是 *net.TCPConn）。
+	// 它只用于设置读写 deadline：设备 socket 被切到原始字节流之后，卡住的一次读
+	// 只能靠 deadline 收回来，否则整个 Start 会挂死。
+	Raw net.Conn
 }
 
 func NewConn(scanner Scanner, sender Sender) *Conn {

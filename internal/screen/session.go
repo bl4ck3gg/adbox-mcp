@@ -23,27 +23,26 @@ import (
 // Session manages one live scrcpy streaming instance for a device.
 // Frame fanout and state use channels and atomics: no mutex touches the delivery path.
 type Session struct {
-	dev       *adb.Device
-	serial    string
-	scid      uint32
-	remoteJar string
-	maxSize    int
-	bitRate    int
+	dev            *adb.Device
+	serial         string
+	scid           uint32
+	remoteJar      string
+	maxSize        int
+	bitRate        int
 	viewerPort     int
 	enableVideoSrc bool
 	enableAudioSrc bool
 	onEnded        func(reason string)
-	uhidOn      atomic.Bool
-	audioActive atomic.Bool
-	audioConn   atomic.Pointer[net.Conn]
-	firstFrame  chan struct{}
-	probeReply  chan net.Conn
-	frameOnce   sync.Once
-	videoOn     atomic.Bool
-	audioOn     atomic.Bool
+	uhidOn         atomic.Bool
+	audioActive    atomic.Bool
+	audioConn      atomic.Pointer[net.Conn]
+	firstFrame     chan struct{}
+	frameOnce      sync.Once
+	videoOn        atomic.Bool
+	audioOn        atomic.Bool
 
-	running   atomic.Bool
-	hub       *Hub
+	running atomic.Bool
+	hub     *Hub
 
 	controlConn   atomic.Pointer[net.Conn]
 	lastClipboard atomic.Pointer[string]
@@ -56,6 +55,11 @@ var (
 	}
 	scidCounter atomic.Uint32
 )
+
+// heartbeatFrame is the device-info message (tag 2) the page receives when there
+// is no video to send. It carries nothing the page needs to act on; its only job
+// is to prove the socket is still carrying bytes.
+var heartbeatFrame = append([]byte{2}, []byte(`{"type":"hb"}`)...)
 
 func init() {
 	scidCounter.Store(0x12340000)
@@ -93,16 +97,16 @@ func NewSession(dev *adb.Device, serial string, opts Options) *Session {
 	}
 	scid := scidCounter.Add(1) & 0x7fffffff
 	se := &Session{
-		dev:        dev,
-		serial:     serial,
-		scid:       scid,
-		remoteJar:  embedded.ScrcpyRemotePath,
-		maxSize:    maxSize,
-		bitRate:    bitRate,
-		viewerPort: opts.ViewerPort,
+		dev:            dev,
+		serial:         serial,
+		scid:           scid,
+		remoteJar:      embedded.ScrcpyRemotePath,
+		maxSize:        maxSize,
+		bitRate:        bitRate,
+		viewerPort:     opts.ViewerPort,
 		enableVideoSrc: opts.videoEnabled(),
 		enableAudioSrc: opts.audioEnabled(),
-		hub:        newHub(),
+		hub:            newHub(),
 	}
 	se.videoOn.Store(opts.videoEnabled())
 	se.audioOn.Store(opts.audioEnabled())
@@ -110,8 +114,7 @@ func NewSession(dev *adb.Device, serial string, opts Options) *Session {
 
 	// The encoder is the expensive part of a mirror. When the last viewer goes
 	// away there is nobody to send frames to, so stop encoding; resume when
-	// somebody attaches. This is the reference implementation's resident
-	// keep-alive, expressed as viewer count instead of a consumer counter.
+	// somebody attaches, as a viewer count rather than a consumer counter.
 	//
 	// Only meaningful when video was enabled at launch: a session started with
 	// video=false has no encoder to stop or start.
@@ -121,6 +124,10 @@ func NewSession(dev *adb.Device, serial string, opts Options) *Session {
 				slog.Info("screen: viewer attached, resuming encoder", "device", se.serial)
 				se.SetVideoEnabled(true)
 			}
+			// Resume lands wherever the scene is: a P-frame here is undecodable by
+			// a viewer that just opened the page, and waiting for the one-second GOP
+			// would show a still picture long enough to look broken.
+			se.RequestKeyFrame()
 		}
 		se.hub.onLastViewer = func() {
 			if se.videoOn.Load() {
@@ -195,21 +202,32 @@ func (s *Session) Start() (webUrl string, err error) {
 
 	time.Sleep(300 * time.Millisecond)
 
-	// 4. Forward abstract socket to a free host port
-	remSpec := adb.ForwardSpec{Protocol: adb.FProtocolAbstract, PortOrName: socketName}
-	fwdPort, err := s.dev.ForwardToFreePort(remSpec)
-	if err != nil {
-		return "", fmt.Errorf("forward scrcpy socket: %w", err)
-	}
-
+	// 4. Dial the sockets the server just opened on the device.
+	//
+	// The adb transport carries them: "localabstract:<name>" is the very service a
+	// `adb forward` listener resolves to, so no port is created on the host. A
+	// forward would be bound on whichever machine runs the adb server, which is not
+	// this process's machine whenever the endpoint is a rack, a container or an SSH
+	// tunnel -- there the forward exists, `adb forward --list` shows it, and every
+	// dial from here is refused, so the whole start used to fail before a single
+	// frame arrived.
 	s.running.Store(true)
 	go s.hub.Run()
+
+	// A failed start owns everything it allocated: the on-device server, the hub
+	// goroutine and any socket already dialed. Without this the error path leaves
+	// an encoder running on the phone and a session nobody can reach.
+	defer func() {
+		if err != nil {
+			s.Close()
+		}
+	}()
 
 	var videoConn net.Conn
 	if s.enableVideoSrc {
 		// Video socket. Always first when video is enabled, and the only one that
 		// receives the dummy byte.
-		videoConn, err = dialDummy(s.dev, fwdPort, 12*time.Second)
+		videoConn, err = dialDummy(s.dev, socketName, 12*time.Second)
 		if err != nil {
 			return "", fmt.Errorf("dial video socket: %w", err)
 		}
@@ -221,7 +239,7 @@ func (s *Session) Start() (webUrl string, err error) {
 	// In control-only mode (video=false, audio=false) there is exactly ONE socket
 	// and it gets the dummy byte because sendDummyByte is once per server run.
 	if !s.enableVideoSrc && !s.enableAudioSrc {
-		control, err := dialDummy(s.dev, fwdPort, 12*time.Second)
+		control, err := dialDummy(s.dev, socketName, 12*time.Second)
 		if err != nil {
 			return "", fmt.Errorf("dial control-only socket: %w", err)
 		}
@@ -242,7 +260,7 @@ func (s *Session) Start() (webUrl string, err error) {
 	// socket and dies.
 	var audioConn net.Conn
 	if s.enableAudioSrc {
-		audioConn = mustDial(s.dev, fwdPort)
+		audioConn = dialSocket(s.dev, socketName)
 		if audioConn == nil {
 			if videoConn != nil {
 				_ = videoConn.Close()
@@ -258,7 +276,7 @@ func (s *Session) Start() (webUrl string, err error) {
 		slog.Info("screen: two-socket layout (video, control)", "device", s.serial)
 	}
 
-	control := mustDial(s.dev, fwdPort)
+	control := dialSocket(s.dev, socketName)
 	if control == nil {
 		if audioConn != nil {
 			_ = audioConn.Close()
@@ -283,7 +301,7 @@ func (s *Session) Start() (webUrl string, err error) {
 	// (portal.go) is the only listener; it routes /device/<serial>/ to handleIndex
 	// and /device/<serial>/ws to handleWS on this session, in this process. Nothing
 	// is proxied over a socket, so a viewer costs one goroutine and no port.
-	slog.Info("screen session started", "device", s.serial, "fwd", fwdPort)
+	slog.Info("screen session started", "device", s.serial, "socket", socketName)
 	return "", nil
 }
 
@@ -298,21 +316,55 @@ func (s *Session) Close() {
 }
 
 func (s *Session) handleWS(w http.ResponseWriter, r *http.Request) {
+	// A session that already ended answers GONE instead of upgrading: an upgraded
+	// socket that will never carry a frame leaves the page showing "live" over a
+	// still picture, and only a reload gets it out of that state.
+	if !s.Running() {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "screen session ended; start one with device_screen_start", http.StatusGone)
+		return
+	}
+
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 
 	c := newClient(conn)
-	s.hub.register <- c
+	// Registering must never block: when the hub has stopped (the video socket
+	// died, the encoder ended the session) nobody is reading this channel, and a
+	// plain send would park this handler forever with the socket open and silent --
+	// the exact "frozen page that only a refresh fixes" this handler used to cause.
+	select {
+	case s.hub.register <- c:
+	case <-s.hub.stop:
+		_ = conn.Close()
+		return
+	}
 
 	// Dedicated per-client writer: pulls frames from bounded channel
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for frame := range c.frames {
-			if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
-				return
+		// HEARTBEAT. A still screen produces no frames -- the encoder has nothing to
+		// send -- so a viewer cannot tell "the phone is idle" from "this socket is
+		// half-open and dead". Two bytes of JSON every few seconds make silence
+		// unambiguous, and the page can then reconnect on silence that is real.
+		hb := time.NewTicker(3 * time.Second)
+		defer hb.Stop()
+		for {
+			select {
+			case frame, ok := <-c.frames:
+				if !ok {
+					return
+				}
+				if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+					return
+				}
+			case <-hb.C:
+				if err := conn.WriteMessage(websocket.BinaryMessage, heartbeatFrame); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -386,6 +438,7 @@ func (s *Session) readVideoLoop(conn net.Conn) {
 
 		// Identify NAL unit type directly
 		hasConfig := isConfig
+		hasSlice := false
 		for i := 0; i+4 < len(frame); i++ {
 			if frame[i] == 0 && frame[i+1] == 0 && (frame[i+2] == 1 || (frame[i+2] == 0 && frame[i+3] == 1)) {
 				offset := i + 3
@@ -396,6 +449,10 @@ func (s *Session) readVideoLoop(conn net.Conn) {
 				if nalType == 7 || nalType == 8 {
 					hasConfig = true
 				}
+				// NAL types 1..5 are the coded slices, i.e. the picture itself.
+				if nalType >= 1 && nalType <= 5 {
+					hasSlice = true
+				}
 				if nalType == 5 {
 					isKey = true
 				}
@@ -405,6 +462,16 @@ func (s *Session) readVideoLoop(conn net.Conn) {
 		if hasConfig {
 			cp := append([]byte(nil), frame...)
 			s.hub.spsPps.Store(&cp)
+		}
+
+		// A packet that carries only parameter sets (SPS/PPS) has no picture in it.
+		// Some encoders emit one before every keyframe, and handing it to a decoder
+		// as if it were a frame wedges the decoder: it produces nothing, and the
+		// frames that follow error out. The parameter sets are not lost -- they are
+		// cached above and prepended to every keyframe -- so there is nothing here
+		// for a viewer to render.
+		if !hasSlice {
+			continue
 		}
 
 		out := frame
@@ -469,15 +536,6 @@ func (s *Session) readControlLoop(conn net.Conn) {
 				break // need more bytes
 			}
 			buf = buf[consumed:]
-
-			// Any valid device message identifies this connection as the control
-			// socket. Reported before the switch so every message type counts.
-			if ch := s.probeReply; ch != nil {
-				select {
-				case ch <- conn:
-				default:
-				}
-			}
 
 			switch ev.Type {
 			case devClipboard:
@@ -852,28 +910,37 @@ func (s *Session) markFirstFrame() {
 // It is discovered at start time, not predicted from the API level.
 func (s *Session) AudioActive() bool { return s.audioActive.Load() }
 
-func mustDial(dev *adb.Device, port int) net.Conn {
-	c, err := dev.DialRemote("127.0.0.1", port)
+// HasVideoSrc reports whether this session was launched with a video encoder at
+// all, which is what a viewer can open. VideoEnabled is the encoder's CURRENT
+// state, and it drops to false whenever the last viewer leaves -- a device list
+// built from that would say "no video" for a phone whose desktop is openable.
+func (s *Session) HasVideoSrc() bool { return s.enableVideoSrc }
+
+// HasAudioSrc is HasVideoSrc for the audio stream.
+func (s *Session) HasAudioSrc() bool { return s.enableAudioSrc }
+
+func dialSocket(dev *adb.Device, socketName string) net.Conn {
+	c, err := dev.DialDeviceSocket(socketName)
 	if err != nil {
+		slog.Warn("screen: dial device socket failed", "socket", socketName, "err", err)
 		return nil
 	}
 	return c
 }
 
-// dialDummy connects to the forwarded socket and consumes the server's dummy
-// byte, retrying until the deadline.
+// dialDummy connects to the device socket and consumes the server's dummy byte,
+// retrying until the deadline.
 //
-// The server is an app_process child. On a cold ART start it is not listening
-// yet when the forward is created, and adb answers a connection to a socket
-// that does not exist with an immediate EOF rather than a refusal 鈥?so a single
-// attempt fails the whole mirror on any device slow enough to lose the race,
-// which is most of them. Retry the pair (connect, read one byte) until the
-// server is actually up.
-func dialDummy(dev *adb.Device, port int, timeout time.Duration) (net.Conn, error) {
+// The server is an app_process child. On a cold ART start it is not listening yet,
+// and adb answers a connection to a socket that does not exist with an immediate
+// failure rather than a refusal -- so a single attempt fails the whole mirror on any
+// device slow enough to lose the race, which is most of them. Retry the pair
+// (connect, read one byte) until the server is actually up.
+func dialDummy(dev *adb.Device, socketName string, timeout time.Duration) (net.Conn, error) {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		c, err := dev.DialRemote("127.0.0.1", port)
+		c, err := dev.DialDeviceSocket(socketName)
 		if err == nil {
 			_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 			buf := make([]byte, 1)

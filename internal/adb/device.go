@@ -1,9 +1,9 @@
 package adb
 
 import (
-	"net"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -743,3 +743,96 @@ func (c *Device) DialRemote(host string, port int) (net.Conn, error) {
 	}
 	return conn, nil
 }
+
+// DialDeviceSocket opens a byte stream to a socket the device itself is listening
+// on, in the "localabstract" namespace scrcpy uses.
+//
+// IT SELECTS THE TRANSPORT INSTEAD OF ASKING FOR A FORWARD. `adb forward tcp:X
+// localabstract:name` resolves to exactly this second service request on an
+// already-selected transport -- the forward is a convenience that binds a listener
+// on the adb server's own machine and copies bytes into that connection. Whenever
+// the adb server is NOT this process's machine (a rack, a container, an SSH
+// tunnel: the normal case for a remote endpoint) the listener exists, `adb forward
+// --list` prints it, and every dial from here is refused -- which is what used to
+// abort every mirror start. Selecting the transport directly has no geography: the
+// bytes come back on the control connection that already works.
+//
+// Each socket is its own adb connection, because a transport connection carries one
+// stream. scrcpy opens several (video, audio, control), so a session dials several.
+func (c *Device) DialDeviceSocket(name string) (net.Conn, error) {
+	if isBlank(name) {
+		return nil, errors.AssertionErrorf("empty device socket name")
+	}
+	conn, err := c.dialDevice()
+	if err != nil {
+		return nil, wrapClientError(err, c, "DialDeviceSocket(%s)", name)
+	}
+	req := "localabstract:" + name
+	adbDebugf("[adb] >> %s", req)
+	if err = conn.SendMessage([]byte(req)); err != nil {
+		_ = conn.Close()
+		return nil, wrapClientError(err, c, "DialDeviceSocket(%s)", name)
+	}
+	// A FAIL here means the device is not listening yet -- scrcpy is an app_process
+	// child that loses that race on a cold start -- so the caller retries.
+	if _, err = conn.ReadStatus(req); err != nil {
+		_ = conn.Close()
+		return nil, wrapClientError(err, c, "DialDeviceSocket(%s)", name)
+	}
+	return &deviceSocket{conn: conn}, nil
+}
+
+// deviceSocket is a transport connection that has been switched to a device socket,
+// presented as a net.Conn: reads and writes are the raw socket bytes, deadlines are
+// pushed down to the underlying connection.
+type deviceSocket struct {
+	conn *wire.Conn
+}
+
+func (d *deviceSocket) Read(p []byte) (int, error)  { return d.conn.Read(p) }
+func (d *deviceSocket) Write(p []byte) (int, error) { return d.conn.Write(p) }
+func (d *deviceSocket) Close() error                { return d.conn.Close() }
+
+func (d *deviceSocket) LocalAddr() net.Addr  { return socketAddr("adb-client") }
+func (d *deviceSocket) RemoteAddr() net.Addr { return socketAddr("adb-device") }
+
+func (d *deviceSocket) SetDeadline(t time.Time) error {
+	if raw := d.rawConn(); raw != nil {
+		return raw.SetDeadline(t)
+	}
+	return nil
+}
+
+func (d *deviceSocket) SetReadDeadline(t time.Time) error {
+	if raw := d.rawConn(); raw != nil {
+		return raw.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (d *deviceSocket) SetWriteDeadline(t time.Time) error {
+	if raw := d.rawConn(); raw != nil {
+		return raw.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+// rawConn prefers the plain net.Conn kept by the dialer; RawTCPConn covers a
+// connection built before that field existed.
+func (d *deviceSocket) rawConn() net.Conn {
+	if d.conn == nil {
+		return nil
+	}
+	if d.conn.Raw != nil {
+		return d.conn.Raw
+	}
+	if d.conn.RawTCPConn != nil {
+		return d.conn.RawTCPConn
+	}
+	return nil
+}
+
+type socketAddr string
+
+func (a socketAddr) Network() string { return "adb" }
+func (a socketAddr) String() string  { return string(a) }

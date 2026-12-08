@@ -16,7 +16,7 @@ it would be noticed.
 
 - **Reconnect from the device side.** If scrcpy dies (encoder crash, app
   rotation storm), the session is dead until `device_screen_start` is called
-  again. The reference implementation supervised and restarted.
+  again. A supervisor that watches and restarts the session would fix that.
 
 - **Input while the screen is off.** `SetDisplayPower(false)` keeps the panel
   dark and uiautomator working, but touches are dropped by the device because
@@ -54,9 +54,9 @@ it would be noticed.
 - **No auth.** The bind address is the only access control. Fine on loopback,
   questionable with `--screen-host 0.0.0.0`.
 
-## What was deliberately not copied from mr-robot
+## Deliberately not implemented
 
-- WebRTC + TURN + ICE (5,213 lines). Replaced by WebSocket + WebCodecs.
+- WebRTC + TURN + ICE. Replaced by WebSocket + WebCodecs.
 - The per-device supervisor state machine. Not needed while a session is
   single-shot; needed the moment reconnection is added.
 - `ControlOnly` mode (control without video) and `DeviceScrcpyPool`. Neither has

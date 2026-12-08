@@ -124,6 +124,11 @@ let waitingForKey = true;
 let keyboardMode = true;
 let panelOn = true;
 let ws = null;
+let lastFrameAt = 0;       // when a frame last reached the canvas
+let lastMsgAt = 0;         // when any message last arrived, frames and heartbeats alike
+let reconnectDelay = 1000;
+let connectTimer = null;
+let errStreak = 0;
 
 // Control message types, mirroring protocol.go. Duplicated here because the page
 // has no build step; both sides must stay in step.
@@ -164,12 +169,89 @@ function initDecoder() {
       }
       ctx.drawImage(frame, 0, 0);
       frame.close();
+      lastFrameAt = performance.now();
+      errStreak = 0;
+      if (statusEl.textContent !== 'live') setStatus('live', '');
     },
-    error: (e) => setStatus('decode error', 'bad'),
+    error: () => {
+      // A decoder that has errored is closed for good: configure() on it throws and
+      // every later frame is refused. Replace it and let the next keyframe set the
+      // new one up -- the hub prefixes SPS/PPS to every IDR, so that is one second
+      // away, not a reload.
+      //
+      // REPLACING IT FROM INSIDE THIS CALLBACK WEDGES THE CODEC. Closing a failed
+      // decoder and building its successor in the same task leaves the successor
+      // failing on its first frame, which calls back here again: one bad chunk then
+      // becomes a permanent "decode error" that only a reload cleared. So the
+      // rebuild is deferred to the next task.
+      errStreak++;
+      const dead = decoder;
+      decoder = null;
+      waitingForKey = true;
+      scheduleRebuild(dead);
+      // A single bad chunk must not paint a red badge: a rebuild usually heals it
+      // within a frame or two, and a badge that blinks is worse than no badge.
+      if (errStreak === 4) setStatus('decode error — recovering', 'bad');
+    },
   });
   return true;
 }
 initDecoder();
+
+// ---- recovery -------------------------------------------------------------
+//
+// EVERY WAY A MIRROR STOPS LOOKS THE SAME FROM HERE: a still picture with "live"
+// in the corner. None of them may need the user to notice and press reload:
+//
+//   * the decoder died (a corrupt chunk, a codec change): it cannot be
+//     reconfigured, only replaced;
+//   * the socket is half-open (laptop slept, tab backgrounded, phone rebooted):
+//     nothing closes it, so nothing reconnects by itself;
+//   * the server restarted: the socket died but the session may not have.
+//
+// LIVENESS IS TESTED ON MESSAGES, NOT ON FRAMES. A still screen legitimately
+// produces nothing, so silence in the video stream says nothing about the socket.
+// The server sends a heartbeat every three seconds that carries no picture, and a
+// page that has received nothing at all for ten seconds is the one case worth
+// acting on.
+//
+// The page never asks the device to reset the video stream. MSG_RESET_VIDEO is a
+// stream-level reset, and sending it in response to a decode error interrupts the
+// stream mid-GOP, which errors again, which resets again -- a reset storm that
+// looked exactly like a decoder that could not be fixed.
+
+let rebuildTimer = null;
+
+function scheduleRebuild(dead) {
+  if (rebuildTimer) return;
+  rebuildTimer = setTimeout(() => {
+    rebuildTimer = null;
+    if (dead) { try { dead.close(); } catch (_) {} }
+    if (!decoder && 'VideoDecoder' in window) initDecoder();
+  }, 60);
+}
+
+function dropDecoder() {
+  const d = decoder;
+  decoder = null;
+  waitingForKey = true;
+  if (d) { try { d.close(); } catch (_) {} }
+  if ('VideoDecoder' in window) initDecoder();
+}
+
+function scheduleConnect(delay) {
+  if (connectTimer) return;
+  connectTimer = setTimeout(() => { connectTimer = null; connect(); }, delay);
+}
+
+function hardReconnect() {
+  const s = ws;
+  ws = null;
+  try { if (s) s.close(); } catch (_) {}
+  // onclose normally schedules the retry; if the socket was already dead there is
+  // no event coming, so schedule here too -- connect() ignores a live socket.
+  scheduleConnect(0);
+}
 
 // ---- audio ----------------------------------------------------------------
 
@@ -238,19 +320,37 @@ function handleAudio(data) {
 }
 
 function connect() {
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const base = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
-  ws = new WebSocket(proto + '//' + location.host + base + 'ws' + location.search);
-  ws.binaryType = 'arraybuffer';
+  const sock = new WebSocket(proto + '//' + location.host + base + 'ws' + location.search);
+  ws = sock;
+  sock.binaryType = 'arraybuffer';
 
-  ws.onopen = () => setStatus('live', '');
-  ws.onclose = () => {
-    setStatus('reconnecting…', 'warn');
-    setTimeout(connect, 1000);          // the session outlives any one tab
+  sock.onopen = () => {
+    reconnectDelay = 1000;
+    errStreak = 0;
+    lastFrameAt = performance.now();
+    lastMsgAt = performance.now();
+    // A new stream may carry a different SPS (the phone rotated, a new encoder
+    // started): the old decoder's configuration does not apply to it.
+    dropDecoder();
+    setStatus('connected, waiting for video', 'warn');
   };
-  ws.onerror = () => setStatus('socket error', 'bad');
+  sock.onclose = () => {
+    if (ws === sock) ws = null;
+    errStreak = 0;
+    dropDecoder();
+    setStatus('reconnecting…', 'warn');
+    const delay = reconnectDelay;
+    reconnectDelay = Math.min(Math.round(reconnectDelay * 1.7), 8000);
+    scheduleConnect(delay);
+  };
+  // onclose always follows onerror, so the retry lives there alone.
+  sock.onerror = () => setStatus('socket error', 'bad');
 
-  ws.onmessage = (e) => {
+  sock.onmessage = (e) => {
+    lastMsgAt = performance.now();
     const buf = new Uint8Array(e.data);
     const tag = buf[0];
     const data = buf.subarray(1);
@@ -261,7 +361,7 @@ function connect() {
 
     // A buffer may hold several NAL units: a keyframe arrives as SPS+PPS+IDR in
     // one piece. Scan all of them, not just the first.
-    let hasSPS = false, hasIDR = false, codecStr = null;
+    let hasSPS = false, hasIDR = false, hasSlice = false, codecStr = null;
     for (let i = 0; i + 4 < data.length; i++) {
       if (data[i] === 0 && data[i+1] === 0 && (data[i+2] === 1 || (data[i+2] === 0 && data[i+3] === 1))) {
         const off = (data[i+2] === 1) ? i + 3 : i + 4;
@@ -271,15 +371,26 @@ function connect() {
           const hex = (n) => n.toString(16).padStart(2, '0').toUpperCase();
           codecStr = 'avc1.' + hex(data[off+1]) + hex(data[off+2]) + hex(data[off+3]);
         }
+        if (nal >= 1 && nal <= 5) hasSlice = true;
         if (nal === 5) hasIDR = true;
       }
     }
 
     if (hasSPS && decoder.state !== 'configured') {
-      decoder.configure({ codec: codecStr || 'avc1.42E01E', optimizeForLatency: true });
-      waitingForKey = true;
+      try {
+        decoder.configure({ codec: codecStr || 'avc1.42E01E', optimizeForLatency: true });
+        waitingForKey = true;
+      } catch (_) {
+        dropDecoder();
+        return;
+      }
     }
     if (decoder.state !== 'configured') return;
+
+    // Parameter sets with no picture in them: some encoders send one of these
+    // before every keyframe, and a decoder fed one of them as if it were a frame
+    // stops producing output and errors on the frames that follow.
+    if (!hasSlice) return;
 
     // WebCodecs requires the first chunk after configure() to be a keyframe. A
     // delta here makes it reject the frame and stay broken for the whole session,
@@ -295,10 +406,41 @@ function connect() {
         timestamp: performance.now() * 1000,
         data,
       }));
-    } catch (_) {}
+    } catch (_) {
+      dropDecoder();
+    }
   };
 }
 connect();
+
+// ---- liveness watchdog ----------------------------------------------------
+//
+// Silence in the VIDEO stream means nothing: a still screen has no frames to send.
+// The server sends a heartbeat every three seconds whether or not there is a
+// picture, so ten seconds without any message at all is proof about the socket --
+// the half-open case that never fires a close event and used to need a reload.
+setInterval(() => {
+  if (document.visibilityState !== 'visible') return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) { scheduleConnect(reconnectDelay); return; }
+  if (performance.now() - lastMsgAt > 10000) {
+    setStatus('socket silent — reconnecting', 'warn');
+    hardReconnect();
+  }
+}, 3000);
+
+// A backgrounded tab has its timers throttled and its socket may be dropped
+// without a close event; coming back to the tab is the moment to find that out.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  lastMsgAt = performance.now();
+  reconnectDelay = 1000;
+  if (!ws || ws.readyState !== WebSocket.OPEN) scheduleConnect(0);
+});
+
+window.addEventListener('online', () => {
+  reconnectDelay = 1000;
+  if (!ws || ws.readyState !== WebSocket.OPEN) scheduleConnect(0);
+});
 
 // ---- control helpers ------------------------------------------------------
 

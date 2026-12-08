@@ -5,12 +5,11 @@ WebCodecs hardware decoder.
 
 ## Why not WebRTC
 
-The reference implementation this was harvested from used WebRTC with a TURN
-server. That is 5,200 lines of Go and a dependency tree (pion, DTLS, SCTP, ICE)
-compensating for problems a forwarded TCP port does not have: it traverses NAT,
-handles many viewers on a lossy public link, and negotiates paths it cannot take.
-Here the transport is `adb forward`, one viewer-per-tab on loopback, and the
-farthest the bytes travel is across a SOCKS5 tunnel we already own.
+WebRTC with a TURN server would mean a large dependency tree (pion, DTLS, SCTP,
+ICE) compensating for problems a forwarded TCP port does not have: it traverses
+NAT, handles many viewers on a lossy public link, and negotiates paths it cannot
+take. Here the transport is `adb forward`, one viewer-per-tab on loopback, and
+the farthest the bytes travel is across a SOCKS5 tunnel we already own.
 
 The stream is plain Annex-B H.264, which means a real streaming middleware
 (MediaMTX, SRS) can be dropped in later to fan out to WebRTC for anyone who needs

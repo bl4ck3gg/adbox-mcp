@@ -129,6 +129,33 @@ func (p *Portal) URL() string {
 	return fmt.Sprintf("http://%s:%s/", host, port)
 }
 
+// URLWithToken is the address to hand a human or a tool: the token rides once in
+// the query, the page stores it as a cookie, and the WebSocket that follows
+// authenticates by that cookie because a browser cannot set a header on a
+// handshake. A URL without the token answers 401, which is what every link handed
+// out before this used to do.
+func (p *Portal) URLWithToken() string {
+	base := p.URL()
+	if base == "" || p.token == "" {
+		return base
+	}
+	return base + "?token=" + url.QueryEscape(p.token)
+}
+
+// DeviceURL is the address of one device's control page, token included when one
+// is required, so a link from a tool opens the mirror instead of a 401.
+func (p *Portal) DeviceURL(serial string) string {
+	base := p.URL()
+	if base == "" {
+		return ""
+	}
+	u := base + "device/" + url.PathEscape(serial) + "/"
+	if p.token != "" {
+		u += "?token=" + url.QueryEscape(p.token)
+	}
+	return u
+}
+
 // route is the whole surface: authenticate, then dispatch on the path.
 func (p *Portal) route(w http.ResponseWriter, r *http.Request) {
 	if !p.authorized(r) {
@@ -247,11 +274,21 @@ func (p *Portal) snapshot() []deviceCard {
 	sessions := p.mgr.List()
 	cards := make([]deviceCard, 0, len(sessions))
 	for _, s := range sessions {
+		// The card carries the token too: a browser that reached the list without
+		// the cookie (a bookmark, a screenshot of the URL) still opens the device
+		// instead of an "unauthorized" page.
+		u := "/device/" + url.PathEscape(s.serial) + "/"
+		if p.token != "" {
+			u += "?token=" + url.QueryEscape(p.token)
+		}
 		cards = append(cards, deviceCard{
-			Serial:  s.serial,
-			URL:     "/device/" + url.PathEscape(s.serial) + "/",
-			Video:   s.VideoEnabled(),
-			Audio:   s.AudioEnabled(),
+			Serial: s.serial,
+			URL:    u,
+			// Launch capabilities, not the live encoder state: a viewer that leaves
+			// pauses the encoder, and a card that followed that would claim the
+			// desktop had gone away.
+			Video:   s.HasVideoSrc(),
+			Audio:   s.HasAudioSrc(),
 			Uhid:    s.uhidOn.Load(),
 			Running: s.running.Load(),
 		})

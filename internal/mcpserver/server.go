@@ -26,12 +26,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"adbox-mcp/internal/endpoint"
-	"adbox-mcp/internal/tasks"
 	"adbox-mcp/internal/screen"
+	"adbox-mcp/internal/tasks"
 	"adbox-mcp/internal/tether"
+	"log/slog"
 	"os"
 	"strconv"
-	"log/slog"
 )
 
 type Server struct {
@@ -84,6 +84,15 @@ func (s *Server) startPortal() {
 	}
 	p := screen.NewPortal(s.screen, host, port, token)
 	url, err := p.Start()
+	if err != nil && port != 0 {
+		// The fixed port is taken: a second adbox-mcp on the same box, or a leftover
+		// from a server that was killed rather than closed. A viewer on an
+		// OS-assigned port beats no viewer, and the URL that results is handed back
+		// in the tool result, so nothing has to be guessed.
+		slog.Warn("portal port busy, falling back to an OS-assigned port", "port", port, "err", err)
+		p = screen.NewPortal(s.screen, host, 0, token)
+		url, err = p.Start()
+	}
 	if err != nil {
 		slog.Warn("portal did not start", "err", err)
 		return
@@ -97,16 +106,15 @@ func (s *Server) PortalURL() string {
 	if s.portal == nil {
 		return ""
 	}
-	return s.portal.URL()
+	return s.portal.URLWithToken()
 }
 
 // DeviceURL returns http://host:port/device/<serial>/?token=...
 func (s *Server) DeviceURL(serial string) string {
-	base := s.PortalURL()
-	if base == "" {
+	if s.portal == nil {
 		return ""
 	}
-	return strings.TrimRight(base, "/") + "/device/" + serial + "/"
+	return s.portal.DeviceURL(serial)
 }
 
 func textResult(v any) (*mcp.CallToolResult, error) {

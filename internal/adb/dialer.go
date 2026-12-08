@@ -48,6 +48,7 @@ func (tcpDialer) Dial(address string) (*wire.Conn, error) {
 		Scanner:    wire.NewScanner(safeConn),
 		Sender:     wire.NewSender(safeConn),
 		RawTCPConn: tcpRaw,
+		Raw:        netConn,
 	}, nil
 }
 

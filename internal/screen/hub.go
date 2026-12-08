@@ -6,9 +6,9 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// Backlog thresholds for the per-viewer drop policy, copied from mr-robot's
-// stream_supervisor.go. A viewer that falls behind skips P-frames until an IDR
-// arrives and the queue has drained below the exit threshold.
+// Backlog thresholds for the per-viewer drop policy. A viewer that falls behind
+// skips P-frames until an IDR arrives and the queue has drained below the exit
+// threshold.
 const (
 	backlogEnterGE      = 10 // queued >= this -> start dropping P
 	backlogExitRemainLT = 3  // queued < this on a keyframe -> stop dropping
